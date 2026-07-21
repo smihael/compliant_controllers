@@ -30,16 +30,20 @@ bool validStepInput(const control::ControlCommand& command,
          command.joint_torque_ff.allFinite();
 }
 
-Eigen::VectorXd vector_or_constant(const std::vector<double>& values, int size, double fallback) {
-  Eigen::VectorXd out(size);
-  if (values.size() == static_cast<size_t>(size)) {
-    out = Eigen::Map<const Eigen::VectorXd>(values.data(), size);
-  } else if (values.size() == 1) {
-    out.setConstant(values.front());
-  } else {
-    out.setConstant(fallback);
+Eigen::VectorXd vector_or_constant(const rclcpp_lifecycle::LifecycleNode& node,
+                                  const std::string& name, int size) {
+  rclcpp::Parameter parameter;
+  if (!node.get_parameter(name, parameter)) {
+    return Eigen::VectorXd::Zero(size);
   }
-  return out;
+  if (parameter.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+    return Eigen::VectorXd::Constant(size, parameter.as_double());
+  }
+  const auto& values = parameter.as_double_array();
+  if (values.size() == static_cast<size_t>(size)) {
+    return Eigen::Map<const Eigen::VectorXd>(values.data(), size);
+  }
+  return Eigen::VectorXd::Constant(size, values.size() == 1 ? values.front() : 0.);
 }
 }  // namespace
 
@@ -74,16 +78,8 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
   }
   num_joints_ = static_cast<int>(joint_names_.size());
 
-  std::vector<double> initial_stiffness;
-  std::vector<double> initial_damping;
-  get_node()->get_parameter("joint_impedance.initial_stiffness", initial_stiffness);
-  get_node()->get_parameter("joint_impedance.initial_damping", initial_damping);
-  double stiffness_fallback{0.0};
-  double damping_fallback{0.0};
-  get_node()->get_parameter("joint_impedance.initial_stiffness", stiffness_fallback);
-  get_node()->get_parameter("joint_impedance.initial_damping", damping_fallback);
-  init_stiffness_ = vector_or_constant(initial_stiffness, num_joints_, stiffness_fallback);
-  init_damping_ = vector_or_constant(initial_damping, num_joints_, damping_fallback);
+  init_stiffness_ = vector_or_constant(*get_node(), "joint_impedance.initial_stiffness", num_joints_);
+  init_damping_ = vector_or_constant(*get_node(), "joint_impedance.initial_damping", num_joints_);
   double filter_alpha{0.99};
   double max_tau_delta{1.0};
   get_node()->get_parameter("joint_impedance.filter_alpha", filter_alpha);
