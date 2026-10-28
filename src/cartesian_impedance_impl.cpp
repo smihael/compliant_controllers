@@ -8,6 +8,7 @@ namespace compliant_controllers {
 
 CartesianImpedanceImpl::CartesianImpedanceImpl(int num_joints) : num_joints_(num_joints) {
   J_.resize(6, num_joints_);
+  J_compliance_.resize(6, num_joints_);
   J_pinv_.resize(num_joints_, 6); 
   I_n_.resize(num_joints_, num_joints_);
   I_n_.setIdentity();
@@ -56,6 +57,22 @@ bool CartesianImpedanceImpl::step(const ControlCommand& command,
 
 
   Eigen::VectorXd tau_task = J_.transpose() * (-command.stiffness * error - command.damping * vel_error);
+  if (compliance_frame_.enabled) {
+    // Evaluate impedance at the compliance point.
+    const Eigen::Vector3d r = compliance_frame_.offset(current_state.orientation);
+    const Eigen::Vector3d r_des = compliance_frame_.offset(command.orientation);
+    error.head<3>() += r - r_des;
+    J_compliance_ = J_;
+    ComplianceFrame::shiftJacobian(J_compliance_, r);
+    vel_error = J_compliance_ * current_state.dq - command.velocity;
+    vel_error.head<3>() -= command.velocity.tail<3>().cross(r_des);
+    const Eigen::Matrix<double, 6, 6> Q = compliance_frame_.axes(current_state.orientation);
+    const Eigen::Matrix<double, 6, 1> wrench = Q *
+      (-command.stiffness * (Q.transpose() * error)
+       -command.damping * (Q.transpose() * vel_error));
+    tau_task.noalias() = J_compliance_.transpose() * wrench;
+  }
+  // Feedforward and nullspace use the control-frame Jacobian.
   Eigen::VectorXd tau_ft_added = J_.transpose() * command.wrench;
   
 
