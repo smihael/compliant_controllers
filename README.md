@@ -65,6 +65,14 @@ ros2 control list_controllers --controller-manager /controller_manager
 ros2 control list_hardware_interfaces --controller-manager /controller_manager
 ```
 
+## Cartesian frames
+
+- `header.frame_id` expresses the command in a reference frame.
+- `target_frame` names the tool frame being commanded. Set it to the configured
+  `control_frame` or a frame rigidly attached to it.
+- `control_frame` selects the model TCP. `compliance_frame` sets the spring
+  point and gain axes independently.
+
 ## Cartesian command example
 
 `test_cartesian_command.py` sends a Cartesian offset from the current end-effector
