@@ -73,6 +73,13 @@ ros2 control list_hardware_interfaces --controller-manager /controller_manager
 - `control_frame` selects the model TCP. `compliance_frame` sets the spring
   point and gain axes independently.
 
+## Payload compensation
+
+Enable `payload_compensation_enabled` and call `~/set_payload` with the extra
+load's mass and CoM inertia. `payload_compensation_alpha` controls smoothing.
+Use `apply_on_activation` while inactive to preload the torque, or send zero
+mass and inertia to clear the load.
+
 ## Cartesian command example
 
 `test_cartesian_command.py` sends a Cartesian offset from the current end-effector
