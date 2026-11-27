@@ -535,16 +535,13 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
         (R * cmd.damping.bottomRightCorner<3, 3>() * R.transpose()).eval();
   }
 
-  // Nullspace & torque feedforward
-  const auto n_qd = msg->nullspace_position.size();
-  const auto n_k = msg->nullspace_stiffness.size();
-  if (n_qd > 0 && n_k == n_qd) {
-    cmd.q_ns_des = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_position.data(), static_cast<long>(n_qd));
-    cmd.k_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_stiffness.data(), static_cast<long>(n_k));
-    if (msg->nullspace_damping.size() == n_qd) {
-      cmd.d_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_damping.data(), static_cast<long>(n_qd));
-    } else {
-      cmd.d_ns = Eigen::VectorXd::Zero(static_cast<long>(n_qd));
+  const auto joint_count = static_cast<size_t>(num_joints_);
+  if (msg->nullspace_position.size() == joint_count &&
+      msg->nullspace_stiffness.size() == joint_count) {
+    cmd.q_ns_des = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_position.data(), num_joints_);
+    cmd.k_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_stiffness.data(), num_joints_);
+    if (msg->nullspace_damping.size() == joint_count) {
+      cmd.d_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_damping.data(), num_joints_);
     }
   }
   if (!msg->torques_ff.empty()) {
