@@ -10,6 +10,7 @@
 #include <std_msgs/msg/int32.hpp>
 
 #include <compliant_controllers/async_diagnostic_logger.hpp>
+#include <compliant_controllers/cmove_action_server.hpp>
 #include <compliant_controllers/friction_compensation.hpp>
 #include <compliant_controllers/joint_limit_repulsion.hpp>
 #include <control/AbstractController.hpp>
@@ -56,6 +57,8 @@ protected:
   DestroyFn* destroy_fn_{nullptr};
   NameFn* name_fn_{nullptr};
 
+  CMoveActionServer cmove_;
+  control::ControlCommand cmove_command_;
   control::ControllerState state_buffer_;
   Eigen::VectorXd tau_out_;
   rclcpp::Time active_since_{0, 0, RCL_ROS_TIME};

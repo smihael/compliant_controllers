@@ -235,6 +235,11 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
       "~/set_payload", std::bind(&GenericCartesianControllerWrapper::setPayload, this,
                                 std::placeholders::_1, std::placeholders::_2));
   }
+  cmove_.configure(get_node(), robot_description_loader_.urdfXml(),
+                   robot_model_.endEffectorFrame(), joint_names_, false,
+                   max_step_guard_enabled_ ? std::min(max_position_command_step_m_, 0.08) : 0.08,
+                   max_step_guard_enabled_ ? std::min(max_orientation_command_step_rad_, 0.35) : 0.35);
+  cmove_command_ = control::ControlCommand(num_joints_);
   logConfigurationSummary();
 
   return CallbackReturn::SUCCESS;
@@ -362,6 +367,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
     writeTorqueOutput();
   }
   payload_controller_active_ = true;
+  cmove_.activate();
   logActivationSummary();
   RCLCPP_DEBUG_STREAM(logger_, "Initial q: " << state_buffer_.q.transpose() << " | tau: " << state_buffer_.tau.transpose() << " | ee: [" << state_buffer_.position.transpose() << "]");
   
@@ -369,6 +375,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
 }
 
 CallbackReturn GenericCartesianControllerWrapper::on_deactivate(const rclcpp_lifecycle::State & /*previous_state*/) {
+  cmove_.deactivate();
   std::lock_guard<std::mutex> payload_lock(payload_mutex_);
   diagnostic_logger_.stop();
   for (auto & ci : command_interfaces_) { ci.set_value(0.0); }
@@ -377,6 +384,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_deactivate(const rclcpp_lif
 }
 
 void GenericCartesianControllerWrapper::cartesian_command_callback(const compliant_controllers_msgs::msg::CartesianCommand::SharedPtr msg) {
+  if (!cmove_.acceptsTopicCommands()) return;
 
   const bool has_stamp = (msg->header.stamp.sec != 0) || (msg->header.stamp.nanosec != 0);
   if (!has_stamp) {
@@ -573,7 +581,7 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
     have_last_command_ = true;
     rt_cartesian_cmd_buffer_.writeFromNonRT(last_command_);
   }
-
+  cmove_.releaseHold();
 }
 
 void GenericCartesianControllerWrapper::position_stiffness_callback(
@@ -649,8 +657,7 @@ void GenericCartesianControllerWrapper::orientation_stiffness_callback(
 controller_interface::return_type GenericCartesianControllerWrapper::update(const rclcpp::Time & /*time*/, const rclcpp::Duration & period) {
 
   readControllerState(state_buffer_);   // updates joint positions, velocities, and torques from hardware interface
-  const control::ControlCommand* latest_cmd = rt_cartesian_cmd_buffer_.readFromRT();
-  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, num_joints_)) {
+  if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
     RCLCPP_ERROR(logger_,
                  "Invalid state/command input (size or non-finite); writing zero torque and returning ERROR.");
     writeZeroTorques();
@@ -658,6 +665,7 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
   }
   const bool model_ok = robot_model_.update(state_buffer_.q); // passes current joint positions to the robot model
   if (!model_ok) {
+    cmove_.update(state_buffer_, false, period.seconds());
     RCLCPP_ERROR_THROTTLE(logger_, *get_node()->get_clock(), 1000,
                           "RobotModel update failed; writing zero torque for this cycle.");
     writeZeroTorques();
@@ -673,6 +681,22 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     RCLCPP_ERROR(logger_, "Control output size mismatch; writing zero torque and returning ERROR.");
     writeZeroTorques();
     return controller_interface::return_type::ERROR;
+  }
+  const bool cmove_active = cmove_.update(state_buffer_, pose_ok, period.seconds());
+  const control::ControlCommand* latest_cmd = rt_cartesian_cmd_buffer_.readFromRT();
+  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, num_joints_)) {
+    RCLCPP_ERROR(logger_, "Invalid Cartesian command; writing zero torque.");
+    writeZeroTorques();
+    return controller_interface::return_type::ERROR;
+  }
+  if (cmove_active) {
+    cmove_command_.stiffness = latest_cmd->stiffness;
+    cmove_command_.damping = latest_cmd->damping;
+    cmove_command_.q_ns_des = latest_cmd->q_ns_des;
+    cmove_command_.k_ns = latest_cmd->k_ns;
+    cmove_command_.d_ns = latest_cmd->d_ns;
+    cmove_.apply(cmove_command_);
+    latest_cmd = &cmove_command_;
   }
   // call step function of the controller implementation, returning control output torques
   const bool step_ok = impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds());

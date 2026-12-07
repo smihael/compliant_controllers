@@ -80,6 +80,28 @@ load's mass and CoM inertia. `payload_compensation_alpha` controls smoothing.
 Use `apply_on_activation` while inactive to preload the torque, or send zero
 mass and inertia to clear the load.
 
+## CMove action
+
+Both wrappers expose `/<namespace>/<controller_name>/cmove` with the
+`compliant_controllers_msgs/action/CMove` type. Send a pose for the configured
+`control_frame`. Set `target.header.frame_id` to the URDF root for an absolute
+target, or to the configured control frame for an offset from the measured
+start pose. An empty frame also denotes the URDF root.
+
+Translation follows a straight line and orientation follows shortest-path
+quaternion interpolation, with a minimum-jerk time profile. Set `duration` in
+seconds or use zero to select a duration from the speed limits. The joint
+wrapper plans the Cartesian path with IK using the URDF joint limits. The
+action uses the controller's existing impedance gains.
+
+The wrapper must be active with fresh, stationary feedback when accepting a
+goal. One goal runs at a time. Feedback includes measured pose and reference
+progress, and success requires the measured TCP to settle near the target.
+Cancellation holds the measured position. Pose commands on the normal
+controller topic resume after the action ends and a fresh command arrives.
+Check the straight path for clearance before sending a goal. CMove does not
+perform collision planning.
+
 ## Cartesian command example
 
 `test_cartesian_command.py` sends a Cartesian offset from the current end-effector

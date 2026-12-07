@@ -123,6 +123,9 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
   }
   impl_->setParameter("joint_impedance.filter_alpha", filter_alpha);
   impl_->setParameter("joint_impedance.max_tau_delta", max_tau_delta);
+  cmove_.configure(get_node(), robot_description_loader_.urdfXml(),
+                   robot_model_.endEffectorFrame(), joint_names_, true);
+  cmove_command_ = control::ControlCommand(num_joints_);
   logConfigurationSummary();
   return CallbackReturn::SUCCESS;
 }
@@ -163,17 +166,20 @@ CallbackReturn GenericJointControllerWrapper::on_activate(const rclcpp_lifecycle
   }
   writeZeroTorques();
 
+  cmove_.activate();
   logActivationSummary();
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn GenericJointControllerWrapper::on_deactivate(const rclcpp_lifecycle::State&) {
+  cmove_.deactivate();
   writeZeroTorques();
   return CallbackReturn::SUCCESS;
 }
 
 void GenericJointControllerWrapper::joint_command_callback(
   const compliant_controllers_msgs::msg::JointCommand::SharedPtr msg) {
+  if (!cmove_.acceptsTopicCommands()) return;
   const bool has_stamp = (msg->header.stamp.sec != 0) || (msg->header.stamp.nanosec != 0);
   if (!has_stamp) {
     RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
@@ -206,23 +212,38 @@ void GenericJointControllerWrapper::joint_command_callback(
     cmd.joint_torque_ff.setZero();
   }
   rt_joint_cmd_buffer_.writeFromNonRT(cmd);
+  cmove_.releaseHold();
 }
 
 controller_interface::return_type GenericJointControllerWrapper::update(
   const rclcpp::Time&, const rclcpp::Duration& period) {
   readControllerState(state_buffer_);
-  const auto* latest_cmd = rt_joint_cmd_buffer_.readFromRT();
-  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, tau_out_, num_joints_)) {
+  if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
     RCLCPP_ERROR(logger_,
                  "Invalid state/command input or output size; writing zero torque and returning ERROR.");
     writeZeroTorques();
     return controller_interface::return_type::ERROR;
   }
   if (!robot_model_.update(state_buffer_.q)) {
+    cmove_.update(state_buffer_, false, period.seconds());
     RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
                           "RobotModel update failed; writing zero torque.");
     writeZeroTorques();
     return controller_interface::return_type::OK;
+  }
+  const bool pose_ok = robot_model_.getPose(state_buffer_.position, state_buffer_.orientation);
+  const bool cmove_active = cmove_.update(state_buffer_, pose_ok, period.seconds());
+  const auto* latest_cmd = rt_joint_cmd_buffer_.readFromRT();
+  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, tau_out_, num_joints_)) {
+    RCLCPP_ERROR(logger_, "Invalid joint command; writing zero torque.");
+    writeZeroTorques();
+    return controller_interface::return_type::ERROR;
+  }
+  if (cmove_active) {
+    cmove_command_.joint_stiffness = latest_cmd->joint_stiffness;
+    cmove_command_.joint_damping = latest_cmd->joint_damping;
+    cmove_.apply(cmove_command_);
+    latest_cmd = &cmove_command_;
   }
   if (!(impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds()))) {
     RCLCPP_ERROR(get_node()->get_logger(),
