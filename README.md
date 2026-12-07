@@ -104,13 +104,13 @@ perform collision planning.
 
 ## Cartesian command example
 
-`test_cartesian_command.py` sends a Cartesian offset from the current end-effector
+`send_cartesian_command.py` sends a Cartesian offset from the current end-effector
 pose. Run it with the same ROS domain as the controller and matching namespace and
 frames. For the Franka Gazebo demo, this command requests a 5 mm X offset:
 
 ```bash
 export ROS_DOMAIN_ID=1
-ros2 run compliant_controllers test_cartesian_command.py \
+ros2 run compliant_controllers send_cartesian_command.py \
   --ros-args -r __ns:=/ \
   -p controller_name:=cartesian_impedance_controller \
   -p base_frame:=fr3_link0 -p ee_frame:=fr3_link8 \

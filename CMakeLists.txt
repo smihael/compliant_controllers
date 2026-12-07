@@ -73,7 +73,7 @@ endif()
 
 if(COMPLIANT_CONTROLLERS_BUILD_TIMING_TESTS)
   add_executable(joint_update_timing_test
-    test/joint_update_timing_test.cpp
+    eval/joint_update_timing_test.cpp
   )
 
   target_include_directories(joint_update_timing_test PUBLIC
@@ -90,7 +90,7 @@ if(COMPLIANT_CONTROLLERS_BUILD_TIMING_TESTS)
   )
 
   add_executable(cartesian_update_timing_test
-    test/cartesian_update_timing_test.cpp
+    eval/cartesian_update_timing_test.cpp
   )
 
   target_include_directories(cartesian_update_timing_test PUBLIC
@@ -179,9 +179,10 @@ install(FILES compliant_controllers.xml
 
 
 install(PROGRAMS
-  scripts/test_cartesian_command.py
-  scripts/test_cartesian_directional_impedance.py
-  scripts/test_stiffness_frame_offset.py
+  scripts/send_cartesian_command.py
+  scripts/send_directional_impedance.py
+  scripts/send_cartesian_stiffness.py
+  scripts/send_cartesian_position_stiffness.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
