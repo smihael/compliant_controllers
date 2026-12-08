@@ -66,6 +66,9 @@ def launch_runtime_actions(context, *args, **kwargs):
     parameters = selected_profile_parameters(
         LaunchConfiguration('robot_profile_file').perform(context),
         LaunchConfiguration('friction_compensation_profile').perform(context))
+    control_frame = LaunchConfiguration('control_frame').perform(context)
+    if control_frame:
+        parameters['control_frame'] = control_frame
     friction_enabled = LaunchConfiguration('friction_compensation_enabled').perform(context)
     dithering_enabled = LaunchConfiguration('dithering_enabled').perform(context)
     gravity_enabled = LaunchConfiguration('gravity_compensation_enabled').perform(context)
@@ -80,6 +83,9 @@ def launch_runtime_actions(context, *args, **kwargs):
         parameters['gravity_compensation_enabled'] = as_bool(gravity_enabled)
     if guard_enabled != '':
         parameters['max_step_guard_enabled'] = as_bool(guard_enabled)
+    compliance_frame = LaunchConfiguration('compliance_frame').perform(context)
+    if compliance_frame:
+        parameters['compliance_frame'] = compliance_frame
     if log_file:
         parameters['log_file'] = log_file
     if plugin_params_file:
@@ -180,7 +186,8 @@ def generate_launch_description():
         DeclareLaunchArgument('controller_manager_timeout', default_value='30'),
         DeclareLaunchArgument('impl_library', default_value=''),
         DeclareLaunchArgument('joints', default_value=''),
-        DeclareLaunchArgument('ee_frame', default_value=''),
+        DeclareLaunchArgument('control_frame', default_value=''),
+        DeclareLaunchArgument('compliance_frame', default_value=''),
         DeclareLaunchArgument('base_frame', default_value=''),
         DeclareLaunchArgument('robot_description_node', default_value=''),
         DeclareLaunchArgument('robot_description_param', default_value=''),

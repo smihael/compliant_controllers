@@ -1,4 +1,6 @@
 #include <compliant_controllers/generic_cartesian_controller_wrapper.hpp>
+#include <compliant_controllers/cartesian_impedance_impl.hpp>
+#include <compliant_controllers/resolve_compliance_frame.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -36,7 +38,11 @@ CallbackReturn GenericCartesianControllerWrapper::on_init() {
 
   logger_ = get_node()->get_logger();
   configureLogging("GenericCartesianControllerWrapper");
+  auto_declare<std::string>("control_frame", "");
+  auto_declare<std::string>("compliance_frame", "");
   auto_declare<bool>("gravity_compensation_enabled", false);
+  auto_declare<bool>("payload_compensation_enabled", false);
+  auto_declare<double>("payload_compensation_alpha", 0.01);
   auto_declare<bool>("dithering_enabled", false);
   auto_declare<bool>("friction_compensation_enabled", false);
   auto_declare<std::string>("friction_compensation.model", "");
@@ -60,6 +66,22 @@ CallbackReturn GenericCartesianControllerWrapper::on_init() {
 
 CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_lifecycle::State & /*previous_state*/) {
 
+  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
+  payload_configured_ = false;
+  payload_controller_active_ = false;
+  payload_apply_on_activation_ = false;
+  payload_activation_target_ = PayloadProperties{};
+  payload_target_base_ = PayloadProperties{};
+  payload_service_.reset();
+  payload_compensation_.reset();
+  rt_payload_buffer_.writeFromNonRT(PayloadProperties{});
+  get_node()->get_parameter("payload_compensation_enabled", payload_compensation_enabled_);
+  get_node()->get_parameter("payload_compensation_alpha", payload_compensation_alpha_);
+  if (!std::isfinite(payload_compensation_alpha_) || payload_compensation_alpha_ <= 0 ||
+      payload_compensation_alpha_ > 1) {
+    RCLCPP_ERROR(logger_, "payload_compensation_alpha must be finite and in (0, 1]");
+    return CallbackReturn::ERROR;
+  }
   // Cartesian command subscription (non RT -> pushes into realtime buffer)
   const auto command_qos = rclcpp::QoS(rclcpp::KeepLast(1));
 
@@ -105,16 +127,54 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
 
   impl_library_ = get_node()->get_parameter("impl_library").as_string();
 
-  std::string ee_frame_hint = get_node()->get_parameter("ee_frame").as_string();
+  std::string control_frame_hint = get_node()->get_parameter("control_frame").as_string();
   if (!robot_description_loader_.load(get_node())) {
     return CallbackReturn::ERROR;
   }
 
+  urdf::Model urdf_model;
+  if (!urdf_model.initString(robot_description_loader_.urdfXml()) || !urdf_model.getRoot()) {
+    RCLCPP_ERROR(logger_, "Cannot determine robot-base frame from URDF");
+    return CallbackReturn::ERROR;
+  }
+  if (control_frame_hint.empty() ||
+      (!urdf_model.getLink(control_frame_hint) && !urdf_model.getJoint(control_frame_hint))) {
+    RCLCPP_ERROR(logger_, "control_frame must name a robot control frame in the URDF "
+                         "(for example fr3_link8 for Franka FR3).");
+    return CallbackReturn::ERROR;
+  }
+  robot_base_frame_ = urdf_model.getRoot()->name;
+  command_tf_listener_.reset();
+  command_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_node()->get_clock());
+  command_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(
+      *command_tf_buffer_, get_node(), true);
+  RCLCPP_INFO(logger_, "Cartesian command coordinates will be transformed into robot base '%s'",
+              robot_base_frame_.c_str());
+
   // Initialize robot model owned by wrapper
-  if(!robot_model_.init(robot_description_loader_.urdfXml(), ee_frame_hint, joint_names_)) {
+  if(!robot_model_.init(robot_description_loader_.urdfXml(), control_frame_hint, joint_names_)) {
     RCLCPP_ERROR(logger_, "Failed to initialize RobotModel with provided URDF");
     return CallbackReturn::ERROR;
   }
+  target_frame_transforms_.clear();
+  robot_frames_.clear();
+  std::vector<urdf::LinkSharedPtr> links;
+  urdf_model.getLinks(links);
+  for (const auto& link : links) {
+    robot_frames_.insert(link->name);
+    if (link->parent_joint) robot_frames_.insert(link->parent_joint->name);
+    try {
+      const auto rigid = resolveComplianceFrame(robot_description_loader_.urdfXml(),
+                                                robot_model_.endEffectorFrame(), link->name);
+      target_frame_transforms_.emplace(link->name, rigid.T_ES);
+      if (link->parent_joint) {
+        target_frame_transforms_.emplace(link->parent_joint->name, rigid.T_ES);
+      }
+    } catch (const std::invalid_argument&) {
+    }
+  }
+  target_frame_transforms_[robot_model_.endEffectorFrame()] = Eigen::Isometry3d::Identity();
+
   if (!joint_limit_repulsion_.configure(
         get_node(), robot_description_loader_.urdfXml(), joint_names_)) {
     return CallbackReturn::ERROR;
@@ -129,6 +189,25 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
     RCLCPP_ERROR(logger_, "Failed to instantiate implementation: %s", load_err.c_str());
     return CallbackReturn::ERROR;
   }
+  const auto compliance_frame = get_node()->get_parameter("compliance_frame").as_string();
+  try {
+    const auto frame = resolveComplianceFrame(robot_description_loader_.urdfXml(),
+                                              robot_model_.endEffectorFrame(), compliance_frame);
+    auto* impedance = dynamic_cast<CartesianImpedanceImpl*>(impl_);
+    if (frame.enabled && !impedance) {
+      throw std::invalid_argument("compliance_frame requires CartesianImpedanceImpl");
+    }
+    compliance_frame_enabled_ = frame.enabled;
+    if (impedance) impedance->configureComplianceFrame(frame);
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR(logger_, "Failed to configure compliance_frame '%s': %s",
+                 compliance_frame.c_str(), e.what());
+    destroyImplementation();
+    return CallbackReturn::ERROR;
+  }
+  RCLCPP_INFO(logger_, "control_frame='%s', compliance_frame='%s' (%s)",
+              robot_model_.endEffectorFrame().c_str(), compliance_frame.c_str(),
+              compliance_frame.empty() ? "legacy base-axis gains" : "rigid remote compliance point and axes");
   if (impl_) {
     impl_->setRobotModel(static_cast<void*>(&robot_model_));
     std::string plugin_params_file;
@@ -143,6 +222,24 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
     }
   }
   RCLCPP_INFO(logger_, "Instantiated control implementation library (initialization deferred): %s", impl_library_.c_str());
+  if (payload_compensation_enabled_ && !dynamic_cast<CartesianImpedanceImpl*>(impl_)) {
+    RCLCPP_ERROR(logger_, "Payload compensation requires CartesianImpedanceImpl");
+    destroyImplementation();
+    return CallbackReturn::ERROR;
+  }
+  payload_jacobian_.setZero(6, num_joints_);
+  payload_torque_.setZero(num_joints_);
+  payload_configured_ = true;
+  if (dynamic_cast<CartesianImpedanceImpl*>(impl_)) {
+    payload_service_ = get_node()->create_service<compliant_controllers_msgs::srv::SetPayload>(
+      "~/set_payload", std::bind(&GenericCartesianControllerWrapper::setPayload, this,
+                                std::placeholders::_1, std::placeholders::_2));
+  }
+  cmove_.configure(get_node(), robot_description_loader_.urdfXml(),
+                   robot_model_.endEffectorFrame(), joint_names_, false,
+                   max_step_guard_enabled_ ? std::min(max_position_command_step_m_, 0.08) : 0.08,
+                   max_step_guard_enabled_ ? std::min(max_orientation_command_step_rad_, 0.35) : 0.35);
+  cmove_command_ = control::ControlCommand(num_joints_);
   logConfigurationSummary();
 
   return CallbackReturn::SUCCESS;
@@ -151,7 +248,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
 void GenericCartesianControllerWrapper::logConfigurationSummary() {
 
   RCLCPP_INFO(logger_,
-              "Wrapper configured: arm_id='%s', joints=%d, ee_frame='%s', urdf='%s', impl='%s'",
+              "Wrapper configured: arm_id='%s', joints=%d, control_frame='%s', urdf='%s', impl='%s'",
               arm_id_.c_str(), num_joints_,
               robot_model_.endEffectorFrame().c_str(),
               robot_description_loader_.sourceDescription().c_str(),
@@ -196,14 +293,18 @@ void GenericCartesianControllerWrapper::logActivationSummary() {
 }
 
 CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifecycle::State & /*previous_state*/) {
+  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
+  payload_controller_active_ = false;
   state_buffer_ = control::ControllerState(num_joints_);
   readControllerState(state_buffer_);
-  robot_model_.update(state_buffer_.q);
+  const bool activation_model_ok = robot_model_.update(state_buffer_.q);
   const bool pose_ok = robot_model_.getPose(state_buffer_.position, state_buffer_.orientation);
   if (!pose_ok) {
     RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 1000,
                          "RobotModel pose update failed; keeping previous EE state.");
   }
+  payload_compensation_.reset();
+  if (payload_apply_on_activation_) payload_compensation_.setApplied(payload_activation_target_);
   active_since_ = get_node()->get_clock()->now();
   error_biased_dither_.reset();
   diagnostic_logger_.start();
@@ -247,6 +348,26 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
     return CallbackReturn::ERROR;
   }
 
+  if (payload_compensation_enabled_ && payload_apply_on_activation_) {
+    // Preload payload torque before the first write.
+    bool compensation_ok = activation_model_ok;
+    if (robot_gravity_compensation_enabled_) {
+      Eigen::VectorXd gravity = Eigen::VectorXd::Zero(num_joints_);
+      compensation_ok = compensation_ok && robot_model_.getGravity(gravity) && gravity.allFinite();
+      if (compensation_ok) tau_out_ += gravity;
+    }
+    compensation_ok = compensation_ok && addPayloadCompensation(pose_ok);
+    if (!compensation_ok) {
+      RCLCPP_ERROR(logger_, "Cannot initialize full payload compensation; refusing activation.");
+      writeZeroTorques();
+      diagnostic_logger_.stop();
+      return CallbackReturn::ERROR;
+    }
+    sanitizeTorqueOutput();
+    writeTorqueOutput();
+  }
+  payload_controller_active_ = true;
+  cmove_.activate();
   logActivationSummary();
   RCLCPP_DEBUG_STREAM(logger_, "Initial q: " << state_buffer_.q.transpose() << " | tau: " << state_buffer_.tau.transpose() << " | ee: [" << state_buffer_.position.transpose() << "]");
   
@@ -254,12 +375,16 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
 }
 
 CallbackReturn GenericCartesianControllerWrapper::on_deactivate(const rclcpp_lifecycle::State & /*previous_state*/) {
+  cmove_.deactivate();
+  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
   diagnostic_logger_.stop();
   for (auto & ci : command_interfaces_) { ci.set_value(0.0); }
+  payload_controller_active_ = false;
   return CallbackReturn::SUCCESS;
 }
 
 void GenericCartesianControllerWrapper::cartesian_command_callback(const compliant_controllers_msgs::msg::CartesianCommand::SharedPtr msg) {
+  if (!cmove_.acceptsTopicCommands()) return;
 
   const bool has_stamp = (msg->header.stamp.sec != 0) || (msg->header.stamp.nanosec != 0);
   if (!has_stamp) {
@@ -283,24 +408,54 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
     return;
   }
 
-  const auto expected_frame = robot_model_.endEffectorFrame();
-  if (!expected_frame.empty()) {
-    auto normalize_frame = [](std::string frame) {
-      while (!frame.empty() && frame.front() == '/') {
-        frame.erase(frame.begin());
-      }
-      return frame;
-    };
-    const auto message_frame = normalize_frame(msg->header.frame_id);
-    const auto expected = normalize_frame(expected_frame);
-    if (message_frame.empty()) {
+  auto source_frame = msg->header.frame_id;
+  while (!source_frame.empty() && source_frame.front() == '/') source_frame.erase(0, 1);
+  if (source_frame.empty()) {
+    RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 2000,
+                         "Dropping CartesianCommand with empty coordinate frame_id.");
+    return;
+  }
+  auto target_frame = msg->target_frame;
+  while (!target_frame.empty() && target_frame.front() == '/') target_frame.erase(0, 1);
+  if (target_frame.empty()) {
+    RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 2000,
+                         "Dropping CartesianCommand with empty target_frame.");
+    return;
+  }
+  Eigen::Isometry3d T_EC = Eigen::Isometry3d::Identity();
+  const auto controlled = target_frame_transforms_.find(target_frame);
+  if (controlled != target_frame_transforms_.end()) {
+    T_EC = controlled->second;
+  } else {
+    try {
+      const auto tf = command_tf_buffer_->lookupTransform(
+          robot_model_.endEffectorFrame(), target_frame, msg_stamp);
+      const auto& t = tf.transform.translation;
+      const auto& q = tf.transform.rotation;
+      T_EC.translation() << t.x, t.y, t.z;
+      T_EC.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+    } catch (const tf2::TransformException& e) {
       RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 2000,
-                           "CartesianCommand header.frame_id is empty; expected controlled frame '%s'.",
-                           expected_frame.c_str());
-    } else if (message_frame != expected) {
+                           "Dropping CartesianCommand: cannot transform target_frame '%s' "
+                           "to control_frame '%s': %s", target_frame.c_str(),
+                           robot_model_.endEffectorFrame().c_str(), e.what());
+      return;
+    }
+  }
+
+  Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d translation = Eigen::Vector3d::Zero();
+  if (source_frame != robot_base_frame_) {
+    try {
+      const auto tf = command_tf_buffer_->lookupTransform(robot_base_frame_, source_frame, msg_stamp);
+      const auto& t = tf.transform.translation;
+      const auto& q = tf.transform.rotation;
+      translation << t.x, t.y, t.z;
+      R = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+    } catch (const tf2::TransformException& e) {
       RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 2000,
-                           "Dropping CartesianCommand for frame '%s'; controller frame is '%s'.",
-                           msg->header.frame_id.c_str(), expected_frame.c_str());
+                           "Dropping CartesianCommand: cannot transform '%s' to '%s': %s",
+                           source_frame.c_str(), robot_base_frame_.c_str(), e.what());
       return;
     }
   }
@@ -311,6 +466,12 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
 
   cmd.orientation = Eigen::Quaterniond(msg->pose.orientation.w, msg->pose.orientation.x,
                                        msg->pose.orientation.y, msg->pose.orientation.z).normalized();
+
+  cmd.position = R * cmd.position + translation;
+  cmd.orientation = Eigen::Quaterniond(R) * cmd.orientation;
+
+  cmd.orientation = (cmd.orientation * Eigen::Quaterniond(T_EC.linear()).conjugate()).normalized();
+  cmd.position -= cmd.orientation * T_EC.translation();
 
   const double position_step = (cmd.position - state_buffer_.position).norm();
   const double orientation_dot = std::clamp(
@@ -362,16 +523,33 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
     cmd.damping.bottomRightCorner(3, 3) = Do;
   }
 
-  // Nullspace & torque feedforward
-  const auto n_qd = msg->nullspace_position.size();
-  const auto n_k = msg->nullspace_stiffness.size();
-  if (n_qd > 0 && n_k == n_qd) {
-    cmd.q_ns_des = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_position.data(), static_cast<long>(n_qd));
-    cmd.k_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_stiffness.data(), static_cast<long>(n_k));
-    if (msg->nullspace_damping.size() == n_qd) {
-      cmd.d_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_damping.data(), static_cast<long>(n_qd));
-    } else {
-      cmd.d_ns = Eigen::VectorXd::Zero(static_cast<long>(n_qd));
+  // Shift twist at the desired pose and wrench at the measured pose.
+  cmd.velocity.head<3>() = (R * cmd.velocity.head<3>()).eval();
+  cmd.velocity.tail<3>() = (R * cmd.velocity.tail<3>()).eval();
+  cmd.wrench.head<3>() = (R * cmd.wrench.head<3>()).eval();
+  cmd.wrench.tail<3>() = (R * cmd.wrench.tail<3>()).eval();
+  const Eigen::Vector3d desired_lever = cmd.orientation * T_EC.translation();
+  const Eigen::Vector3d measured_lever = state_buffer_.orientation * T_EC.translation();
+  cmd.velocity.head<3>() -= cmd.velocity.tail<3>().cross(desired_lever);
+  cmd.wrench.tail<3>() += measured_lever.cross(cmd.wrench.head<3>());
+  if (!compliance_frame_enabled_) {
+    cmd.stiffness.topLeftCorner<3, 3>() =
+        (R * cmd.stiffness.topLeftCorner<3, 3>() * R.transpose()).eval();
+    cmd.stiffness.bottomRightCorner<3, 3>() =
+        (R * cmd.stiffness.bottomRightCorner<3, 3>() * R.transpose()).eval();
+    cmd.damping.topLeftCorner<3, 3>() =
+        (R * cmd.damping.topLeftCorner<3, 3>() * R.transpose()).eval();
+    cmd.damping.bottomRightCorner<3, 3>() =
+        (R * cmd.damping.bottomRightCorner<3, 3>() * R.transpose()).eval();
+  }
+
+  const auto joint_count = static_cast<size_t>(num_joints_);
+  if (msg->nullspace_position.size() == joint_count &&
+      msg->nullspace_stiffness.size() == joint_count) {
+    cmd.q_ns_des = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_position.data(), num_joints_);
+    cmd.k_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_stiffness.data(), num_joints_);
+    if (msg->nullspace_damping.size() == joint_count) {
+      cmd.d_ns = Eigen::Map<const Eigen::VectorXd>(msg->nullspace_damping.data(), num_joints_);
     }
   }
   if (!msg->torques_ff.empty()) {
@@ -381,6 +559,10 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
   // print all cmd fields
   std::ostringstream oss;
   oss << "Received CartesianCommand:\n";
+  oss << "  reference_frame: " << source_frame << "\n";
+  oss << "  target_frame: " << target_frame << "\n";
+  oss << "  converted_to: " << robot_model_.endEffectorFrame()
+      << " in " << robot_base_frame_ << " coordinates\n";
   oss << "  position: [" << cmd.position.x() << ", " << cmd.position.y() << ", " << cmd.position.z() << "]\n";
   oss << "  orientation: [" << cmd.orientation.w() << ", " << cmd.orientation.x() << ", " << cmd.orientation.y() << ", " << cmd.orientation.z() << "]\n";
   oss << "  velocity: " << cmd.velocity.transpose() << "\n";
@@ -399,7 +581,7 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
     have_last_command_ = true;
     rt_cartesian_cmd_buffer_.writeFromNonRT(last_command_);
   }
-
+  cmove_.releaseHold();
 }
 
 void GenericCartesianControllerWrapper::position_stiffness_callback(
@@ -475,8 +657,7 @@ void GenericCartesianControllerWrapper::orientation_stiffness_callback(
 controller_interface::return_type GenericCartesianControllerWrapper::update(const rclcpp::Time & /*time*/, const rclcpp::Duration & period) {
 
   readControllerState(state_buffer_);   // updates joint positions, velocities, and torques from hardware interface
-  const control::ControlCommand* latest_cmd = rt_cartesian_cmd_buffer_.readFromRT();
-  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, num_joints_)) {
+  if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
     RCLCPP_ERROR(logger_,
                  "Invalid state/command input (size or non-finite); writing zero torque and returning ERROR.");
     writeZeroTorques();
@@ -484,6 +665,7 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
   }
   const bool model_ok = robot_model_.update(state_buffer_.q); // passes current joint positions to the robot model
   if (!model_ok) {
+    cmove_.update(state_buffer_, false, period.seconds());
     RCLCPP_ERROR_THROTTLE(logger_, *get_node()->get_clock(), 1000,
                           "RobotModel update failed; writing zero torque for this cycle.");
     writeZeroTorques();
@@ -499,6 +681,22 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     RCLCPP_ERROR(logger_, "Control output size mismatch; writing zero torque and returning ERROR.");
     writeZeroTorques();
     return controller_interface::return_type::ERROR;
+  }
+  const bool cmove_active = cmove_.update(state_buffer_, pose_ok, period.seconds());
+  const control::ControlCommand* latest_cmd = rt_cartesian_cmd_buffer_.readFromRT();
+  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, num_joints_)) {
+    RCLCPP_ERROR(logger_, "Invalid Cartesian command; writing zero torque.");
+    writeZeroTorques();
+    return controller_interface::return_type::ERROR;
+  }
+  if (cmove_active) {
+    cmove_command_.stiffness = latest_cmd->stiffness;
+    cmove_command_.damping = latest_cmd->damping;
+    cmove_command_.q_ns_des = latest_cmd->q_ns_des;
+    cmove_command_.k_ns = latest_cmd->k_ns;
+    cmove_command_.d_ns = latest_cmd->d_ns;
+    cmove_.apply(cmove_command_);
+    latest_cmd = &cmove_command_;
   }
   // call step function of the controller implementation, returning control output torques
   const bool step_ok = impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds());
@@ -526,6 +724,12 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     if (robot_gravity_compensation_enabled_ && gravity_ok) {
       tau_out_ += gravity;
     }
+  }
+  if (!addPayloadCompensation(pose_ok)) {
+    RCLCPP_ERROR_THROTTLE(logger_, *get_node()->get_clock(), 1000,
+                         "Invalid payload compensation; writing zero torque.");
+    writeZeroTorques();
+    return controller_interface::return_type::OK;
   }
   addFrictionCompensation(period.seconds());
   addErrorBiasedDither(*latest_cmd, period.seconds());

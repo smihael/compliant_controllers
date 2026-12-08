@@ -96,6 +96,8 @@ class DirectionalImpedanceDemo(Node):
         angle_rad = math.radians(angle_deg)
         cmd = CartesianCommand()
         cmd.header.stamp = self.get_clock().now().to_msg()
+        cmd.header.frame_id = base
+        cmd.target_frame = ee
         # Position target: keep XY, apply optional dz offset
         cmd.pose.position.x = tf.transform.translation.x
         cmd.pose.position.y = tf.transform.translation.y
@@ -139,4 +141,4 @@ if __name__ == '__main__':
     main()
 
 # Usage example:
-# ros2 run compliant_controllers test_cartesian_directional_impedance.py --ros-args -p angle_deg:=45 -p k_compliant:=200 -p k_stiff_xy:=0 -p k_stiff_z:=2500 -p k_rot:=20
+# ros2 run compliant_controllers send_directional_impedance.py --ros-args -p angle_deg:=45 -p k_compliant:=200 -p k_stiff_xy:=0 -p k_stiff_z:=2500 -p k_rot:=20

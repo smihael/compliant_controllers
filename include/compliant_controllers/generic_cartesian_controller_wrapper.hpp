@@ -1,13 +1,19 @@
 #pragma once
 
+#include <set>
+#include <compliant_controllers/payload_compensation.hpp>
+#include <compliant_controllers_msgs/srv/set_payload.hpp>
 #include <array>
 #include <mutex>
+#include <map>
 #include <numbers>
 #include <string>
 #include <Eigen/Eigen>
 #include <controller_interface/controller_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/int32.hpp>
@@ -32,6 +38,31 @@ public:
   CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
 
 private:
+  bool payload_compensation_enabled_{false};
+  double payload_compensation_alpha_{0.01};
+  PayloadCompensation payload_compensation_;
+  PayloadProperties payload_target_base_;
+  realtime_tools::RealtimeBuffer<PayloadProperties> rt_payload_buffer_;
+  std::mutex payload_mutex_;
+  bool payload_configured_{false};
+  // Guarded by payload_mutex_.
+  bool payload_controller_active_{false};
+  bool payload_apply_on_activation_{false};
+  PayloadProperties payload_activation_target_;
+  std::set<std::string> robot_frames_;
+  Eigen::Matrix<double, 6, Eigen::Dynamic> payload_jacobian_;
+  Eigen::VectorXd payload_torque_;
+  rclcpp::Service<compliant_controllers_msgs::srv::SetPayload>::SharedPtr payload_service_;
+  void setPayload(const std::shared_ptr<compliant_controllers_msgs::srv::SetPayload::Request> request,
+                  std::shared_ptr<compliant_controllers_msgs::srv::SetPayload::Response> response);
+  bool addPayloadCompensation(bool pose_ok);
+
+  std::string robot_base_frame_;
+  // Cached fixed URDF offsets.
+  std::map<std::string, Eigen::Isometry3d> target_frame_transforms_;
+  bool compliance_frame_enabled_{false};
+  std::unique_ptr<tf2_ros::Buffer> command_tf_buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> command_tf_listener_;
   double init_k_pos_{};
   double init_k_ori_{};
   bool max_step_guard_enabled_{true};

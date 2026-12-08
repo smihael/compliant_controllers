@@ -65,15 +65,52 @@ ros2 control list_controllers --controller-manager /controller_manager
 ros2 control list_hardware_interfaces --controller-manager /controller_manager
 ```
 
+## Cartesian frames
+
+- `header.frame_id` expresses the command in a reference frame.
+- `target_frame` names the tool frame being commanded. Set it to the configured
+  `control_frame` or a frame rigidly attached to it.
+- `control_frame` selects the model TCP. `compliance_frame` sets the spring
+  point and gain axes independently.
+
+## Payload compensation
+
+Enable `payload_compensation_enabled` and call `~/set_payload` with the extra
+load's mass and CoM inertia. `payload_compensation_alpha` controls smoothing.
+Use `apply_on_activation` while inactive to preload the torque, or send zero
+mass and inertia to clear the load.
+
+## CMove action
+
+Both wrappers expose `/<namespace>/<controller_name>/cmove` with the
+`compliant_controllers_msgs/action/CMove` type. Send a pose for the configured
+`control_frame`. Set `target.header.frame_id` to the URDF root for an absolute
+target, or to the configured control frame for an offset from the measured
+start pose. An empty frame also denotes the URDF root.
+
+Translation follows a straight line and orientation follows shortest-path
+quaternion interpolation, with a minimum-jerk time profile. Set `duration` in
+seconds or use zero to select a duration from the speed limits. The joint
+wrapper plans the Cartesian path with IK using the URDF joint limits. The
+action uses the controller's existing impedance gains.
+
+The wrapper must be active with fresh, stationary feedback when accepting a
+goal. One goal runs at a time. Feedback includes measured pose and reference
+progress, and success requires the measured TCP to settle near the target.
+Cancellation holds the measured position. Pose commands on the normal
+controller topic resume after the action ends and a fresh command arrives.
+Check the straight path for clearance before sending a goal. CMove does not
+perform collision planning.
+
 ## Cartesian command example
 
-`test_cartesian_command.py` sends a Cartesian offset from the current end-effector
+`send_cartesian_command.py` sends a Cartesian offset from the current end-effector
 pose. Run it with the same ROS domain as the controller and matching namespace and
 frames. For the Franka Gazebo demo, this command requests a 5 mm X offset:
 
 ```bash
 export ROS_DOMAIN_ID=1
-ros2 run compliant_controllers test_cartesian_command.py \
+ros2 run compliant_controllers send_cartesian_command.py \
   --ros-args -r __ns:=/ \
   -p controller_name:=cartesian_impedance_controller \
   -p base_frame:=fr3_link0 -p ee_frame:=fr3_link8 \

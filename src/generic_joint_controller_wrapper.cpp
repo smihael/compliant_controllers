@@ -30,16 +30,20 @@ bool validStepInput(const control::ControlCommand& command,
          command.joint_torque_ff.allFinite();
 }
 
-Eigen::VectorXd vector_or_constant(const std::vector<double>& values, int size, double fallback) {
-  Eigen::VectorXd out(size);
-  if (values.size() == static_cast<size_t>(size)) {
-    out = Eigen::Map<const Eigen::VectorXd>(values.data(), size);
-  } else if (values.size() == 1) {
-    out.setConstant(values.front());
-  } else {
-    out.setConstant(fallback);
+Eigen::VectorXd vector_or_constant(const rclcpp_lifecycle::LifecycleNode& node,
+                                  const std::string& name, int size) {
+  rclcpp::Parameter parameter;
+  if (!node.get_parameter(name, parameter)) {
+    return Eigen::VectorXd::Zero(size);
   }
-  return out;
+  if (parameter.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+    return Eigen::VectorXd::Constant(size, parameter.as_double());
+  }
+  const auto& values = parameter.as_double_array();
+  if (values.size() == static_cast<size_t>(size)) {
+    return Eigen::Map<const Eigen::VectorXd>(values.data(), size);
+  }
+  return Eigen::VectorXd::Constant(size, values.size() == 1 ? values.front() : 0.);
 }
 }  // namespace
 
@@ -50,6 +54,7 @@ CallbackReturn GenericJointControllerWrapper::on_init() {
 
   logger_ = get_node()->get_logger();
   configureLogging("GenericJointControllerWrapper");
+  auto_declare<std::string>("control_frame", "");
   auto_declare<bool>("friction_compensation_enabled", false);
   auto_declare<std::string>("friction_compensation.model", "");
   auto_declare<double>("friction_compensation.scale", 1.0);
@@ -73,16 +78,8 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
   }
   num_joints_ = static_cast<int>(joint_names_.size());
 
-  std::vector<double> initial_stiffness;
-  std::vector<double> initial_damping;
-  get_node()->get_parameter("joint_impedance.initial_stiffness", initial_stiffness);
-  get_node()->get_parameter("joint_impedance.initial_damping", initial_damping);
-  double stiffness_fallback{0.0};
-  double damping_fallback{0.0};
-  get_node()->get_parameter("joint_impedance.initial_stiffness", stiffness_fallback);
-  get_node()->get_parameter("joint_impedance.initial_damping", damping_fallback);
-  init_stiffness_ = vector_or_constant(initial_stiffness, num_joints_, stiffness_fallback);
-  init_damping_ = vector_or_constant(initial_damping, num_joints_, damping_fallback);
+  init_stiffness_ = vector_or_constant(*get_node(), "joint_impedance.initial_stiffness", num_joints_);
+  init_damping_ = vector_or_constant(*get_node(), "joint_impedance.initial_damping", num_joints_);
   double filter_alpha{0.99};
   double max_tau_delta{1.0};
   get_node()->get_parameter("joint_impedance.filter_alpha", filter_alpha);
@@ -105,12 +102,12 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
 
   impl_library_ = get_node()->get_parameter("impl_library").as_string();
 
-  std::string ee_frame_hint;
-  get_node()->get_parameter("ee_frame", ee_frame_hint);
+  std::string control_frame_hint;
+  get_node()->get_parameter("control_frame", control_frame_hint);
   if (!robot_description_loader_.load(get_node())) {
     return CallbackReturn::ERROR;
   }
-  if (!robot_model_.init(robot_description_loader_.urdfXml(), ee_frame_hint, joint_names_)) {
+  if (!robot_model_.init(robot_description_loader_.urdfXml(), control_frame_hint, joint_names_)) {
     RCLCPP_ERROR(get_node()->get_logger(), "Failed to initialize RobotModel with provided URDF");
     return CallbackReturn::ERROR;
   }
@@ -126,6 +123,9 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
   }
   impl_->setParameter("joint_impedance.filter_alpha", filter_alpha);
   impl_->setParameter("joint_impedance.max_tau_delta", max_tau_delta);
+  cmove_.configure(get_node(), robot_description_loader_.urdfXml(),
+                   robot_model_.endEffectorFrame(), joint_names_, true);
+  cmove_command_ = control::ControlCommand(num_joints_);
   logConfigurationSummary();
   return CallbackReturn::SUCCESS;
 }
@@ -166,17 +166,20 @@ CallbackReturn GenericJointControllerWrapper::on_activate(const rclcpp_lifecycle
   }
   writeZeroTorques();
 
+  cmove_.activate();
   logActivationSummary();
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn GenericJointControllerWrapper::on_deactivate(const rclcpp_lifecycle::State&) {
+  cmove_.deactivate();
   writeZeroTorques();
   return CallbackReturn::SUCCESS;
 }
 
 void GenericJointControllerWrapper::joint_command_callback(
   const compliant_controllers_msgs::msg::JointCommand::SharedPtr msg) {
+  if (!cmove_.acceptsTopicCommands()) return;
   const bool has_stamp = (msg->header.stamp.sec != 0) || (msg->header.stamp.nanosec != 0);
   if (!has_stamp) {
     RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
@@ -209,23 +212,38 @@ void GenericJointControllerWrapper::joint_command_callback(
     cmd.joint_torque_ff.setZero();
   }
   rt_joint_cmd_buffer_.writeFromNonRT(cmd);
+  cmove_.releaseHold();
 }
 
 controller_interface::return_type GenericJointControllerWrapper::update(
   const rclcpp::Time&, const rclcpp::Duration& period) {
   readControllerState(state_buffer_);
-  const auto* latest_cmd = rt_joint_cmd_buffer_.readFromRT();
-  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, tau_out_, num_joints_)) {
+  if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
     RCLCPP_ERROR(logger_,
                  "Invalid state/command input or output size; writing zero torque and returning ERROR.");
     writeZeroTorques();
     return controller_interface::return_type::ERROR;
   }
   if (!robot_model_.update(state_buffer_.q)) {
+    cmove_.update(state_buffer_, false, period.seconds());
     RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
                           "RobotModel update failed; writing zero torque.");
     writeZeroTorques();
     return controller_interface::return_type::OK;
+  }
+  const bool pose_ok = robot_model_.getPose(state_buffer_.position, state_buffer_.orientation);
+  const bool cmove_active = cmove_.update(state_buffer_, pose_ok, period.seconds());
+  const auto* latest_cmd = rt_joint_cmd_buffer_.readFromRT();
+  if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, tau_out_, num_joints_)) {
+    RCLCPP_ERROR(logger_, "Invalid joint command; writing zero torque.");
+    writeZeroTorques();
+    return controller_interface::return_type::ERROR;
+  }
+  if (cmove_active) {
+    cmove_command_.joint_stiffness = latest_cmd->joint_stiffness;
+    cmove_command_.joint_damping = latest_cmd->joint_damping;
+    cmove_.apply(cmove_command_);
+    latest_cmd = &cmove_command_;
   }
   if (!(impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds()))) {
     RCLCPP_ERROR(get_node()->get_logger(),
