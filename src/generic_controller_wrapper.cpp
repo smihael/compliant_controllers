@@ -45,6 +45,7 @@ void GenericControllerWrapper::configureLogging(const std::string& wrapper_name)
 }
 
 bool GenericControllerWrapper::instantiateImplementation(std::string& err) {
+  implementation_parameters_.clear();
   if (impl_) {
     destroyImplementation();
   }
