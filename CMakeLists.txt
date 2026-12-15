@@ -113,6 +113,7 @@ add_library(${PROJECT_NAME} SHARED
   src/async_diagnostic_logger.cpp
   src/cartesian_error_biased_dither.cpp
   src/friction_compensation.cpp
+  src/controller_state_service.cpp
   src/generic_controller_wrapper.cpp
   src/generic_cartesian_controller_wrapper.cpp 
   src/generic_joint_controller_wrapper.cpp
@@ -193,5 +194,12 @@ install(DIRECTORY launch/
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME} cartesian_impedance_impl joint_impedance_impl)
 ament_export_dependencies(controller_interface pluginlib rclcpp rclcpp_action rclcpp_lifecycle hardware_interface geometry_msgs std_msgs sensor_msgs franka_msgs pinocchio ament_index_cpp ros2_control_robot_dynamics urdf tf2_ros)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_controller_input_snapshot test/test_controller_input_snapshot.cpp)
+  ament_target_dependencies(test_controller_input_snapshot compliant_controllers_msgs)
+  target_include_directories(test_controller_input_snapshot PRIVATE src include ${EIGEN3_INCLUDE_DIRS})
+endif()
 
 ament_package()

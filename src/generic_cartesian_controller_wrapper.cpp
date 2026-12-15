@@ -215,10 +215,10 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
     get_node()->get_parameter("plugin_params_file", plugin_params_file);
     get_node()->get_parameter("log_file", log_file);
     if (!plugin_params_file.empty()) {
-      impl_->setParameter("plugin_params_file", plugin_params_file);
+      setImplementationParameter("plugin_params_file", plugin_params_file);
     }
     if (!log_file.empty()) {
-      impl_->setParameter("log_file", log_file);
+      setImplementationParameter("log_file", log_file);
     }
   }
   RCLCPP_INFO(logger_, "Instantiated control implementation library (initialization deferred): %s", impl_library_.c_str());
@@ -240,6 +240,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
                    max_step_guard_enabled_ ? std::min(max_position_command_step_m_, 0.08) : 0.08,
                    max_step_guard_enabled_ ? std::min(max_orientation_command_step_rad_, 0.35) : 0.35);
   cmove_command_ = control::ControlCommand(num_joints_);
+  configureStateService();
   logConfigurationSummary();
 
   return CallbackReturn::SUCCESS;
@@ -293,6 +294,7 @@ void GenericCartesianControllerWrapper::logActivationSummary() {
 }
 
 CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifecycle::State & /*previous_state*/) {
+  input_snapshot_.invalidate();
   std::lock_guard<std::mutex> payload_lock(payload_mutex_);
   payload_controller_active_ = false;
   state_buffer_ = control::ControllerState(num_joints_);
@@ -654,7 +656,7 @@ void GenericCartesianControllerWrapper::orientation_stiffness_callback(
                      << input);
 }
 
-controller_interface::return_type GenericCartesianControllerWrapper::update(const rclcpp::Time & /*time*/, const rclcpp::Duration & period) {
+controller_interface::return_type GenericCartesianControllerWrapper::update(const rclcpp::Time & time, const rclcpp::Duration & period) {
 
   readControllerState(state_buffer_);   // updates joint positions, velocities, and torques from hardware interface
   if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
@@ -699,6 +701,7 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     latest_cmd = &cmove_command_;
   }
   // call step function of the controller implementation, returning control output torques
+  captureImplementationInput(*latest_cmd, time, period);
   const bool step_ok = impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds());
   if (!step_ok) {
     RCLCPP_ERROR(logger_,

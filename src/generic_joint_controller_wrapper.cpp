@@ -121,16 +121,18 @@ CallbackReturn GenericJointControllerWrapper::on_configure(const rclcpp_lifecycl
     RCLCPP_ERROR(get_node()->get_logger(), "Failed to instantiate joint implementation: %s", load_err.c_str());
     return CallbackReturn::ERROR;
   }
-  impl_->setParameter("joint_impedance.filter_alpha", filter_alpha);
-  impl_->setParameter("joint_impedance.max_tau_delta", max_tau_delta);
+  setImplementationParameter("joint_impedance.filter_alpha", filter_alpha);
+  setImplementationParameter("joint_impedance.max_tau_delta", max_tau_delta);
   cmove_.configure(get_node(), robot_description_loader_.urdfXml(),
                    robot_model_.endEffectorFrame(), joint_names_, true);
   cmove_command_ = control::ControlCommand(num_joints_);
+  configureStateService();
   logConfigurationSummary();
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn GenericJointControllerWrapper::on_activate(const rclcpp_lifecycle::State&) {
+  input_snapshot_.invalidate();
   state_buffer_ = control::ControllerState(num_joints_);
   readControllerState(state_buffer_);
   active_since_ = get_node()->get_clock()->now();
@@ -216,7 +218,7 @@ void GenericJointControllerWrapper::joint_command_callback(
 }
 
 controller_interface::return_type GenericJointControllerWrapper::update(
-  const rclcpp::Time&, const rclcpp::Duration& period) {
+  const rclcpp::Time& time, const rclcpp::Duration& period) {
   readControllerState(state_buffer_);
   if (!state_buffer_.q.allFinite() || !state_buffer_.dq.allFinite()) {
     RCLCPP_ERROR(logger_,
@@ -245,6 +247,7 @@ controller_interface::return_type GenericJointControllerWrapper::update(
     cmove_.apply(cmove_command_);
     latest_cmd = &cmove_command_;
   }
+  captureImplementationInput(*latest_cmd, time, period);
   if (!(impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds()))) {
     RCLCPP_ERROR(get_node()->get_logger(),
                  "Joint impl '%s' reported step() failure.",
