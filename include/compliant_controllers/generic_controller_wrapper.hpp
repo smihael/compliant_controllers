@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <compliant_controllers/controller_input_snapshot.hpp>
+#include <compliant_controllers_msgs/srv/get_controller_state.hpp>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -36,6 +38,24 @@ protected:
   void destroyImplementation();
   void diagnostic_log_filter_tag_callback(const std_msgs::msg::Int32::SharedPtr msg);
   void readControllerState(control::ControllerState& out);
+  void configureStateService();
+  void setImplementationParameter(const std::string& name, const control::AbstractController::ParameterValue& value);
+  void captureImplementationInput(const control::ControlCommand& command,
+                                  const rclcpp::Time& time, const rclcpp::Duration& period);
+  ControllerInputSnapshotBuffer input_snapshot_;
+ private:
+  void getControllerState(
+      const std::shared_ptr<compliant_controllers_msgs::srv::GetControllerState::Request> request,
+      std::shared_ptr<compliant_controllers_msgs::srv::GetControllerState::Response> response);
+  rclcpp::Service<compliant_controllers_msgs::srv::GetControllerState>::SharedPtr state_service_;
+  std::string snapshot_reference_frame_, snapshot_control_frame_, snapshot_compliance_frame_;
+  std::string snapshot_implementation_, snapshot_implementation_library_, snapshot_robot_description_;
+  std::vector<std::string> snapshot_joint_names_;
+  std::vector<rcl_interfaces::msg::Parameter> implementation_parameters_, snapshot_implementation_parameters_;
+  std::mutex state_service_metadata_mutex_;
+  bool snapshot_compliance_enabled_{false};
+  Eigen::Isometry3d snapshot_control_to_compliance_{Eigen::Isometry3d::Identity()};
+ protected:
   void sanitizeTorqueOutput();
   void writeTorqueOutput();
   void writeZeroTorques();
