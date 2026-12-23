@@ -25,6 +25,8 @@
   <depend>compliant_controllers_msgs</depend>
   <depend>ros2_control_robot_dynamics</depend>
   <depend>urdf</depend>
+  <depend>tf2</depend>
+  <depend>tf2_msgs</depend>
   <depend>tf2_ros</depend>
   <depend>sensor_msgs</depend>
   <depend>eigen</depend>

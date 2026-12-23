@@ -1,6 +1,9 @@
 #pragma once
 
 #include <set>
+#include <tf2/buffer_core.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
+#include <compliant_controllers_msgs/srv/set_compliance_frame.hpp>
 #include <compliant_controllers/payload_compensation.hpp>
 #include <compliant_controllers_msgs/srv/set_payload.hpp>
 #include <array>
@@ -28,6 +31,8 @@ using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface
 
 namespace compliant_controllers {
 
+class CartesianImpedanceImpl;
+
 class GenericCartesianControllerWrapper : public GenericControllerWrapper {
 public:
   controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
@@ -43,10 +48,10 @@ private:
   PayloadCompensation payload_compensation_;
   PayloadProperties payload_target_base_;
   realtime_tools::RealtimeBuffer<PayloadProperties> rt_payload_buffer_;
-  std::mutex payload_mutex_;
+  std::mutex service_mutex_;
   bool payload_configured_{false};
-  // Guarded by payload_mutex_.
-  bool payload_controller_active_{false};
+  // Guarded by service_mutex_.
+  bool controller_active_{false};
   bool payload_apply_on_activation_{false};
   PayloadProperties payload_activation_target_;
   std::set<std::string> robot_frames_;
@@ -60,7 +65,17 @@ private:
   std::string robot_base_frame_;
   // Cached fixed URDF offsets.
   std::map<std::string, Eigen::Isometry3d> target_frame_transforms_;
-  bool compliance_frame_enabled_{false};
+  using SetComplianceFrame = compliant_controllers_msgs::srv::SetComplianceFrame;
+  static constexpr const char* kVirtualPivot = "__compliance__";
+  CartesianImpedanceImpl* impedance_{nullptr};  // Non-owning view of impl_ while configured.
+  ComplianceFrame configured_compliance_;
+  std::shared_ptr<tf2::BufferCore> static_tf_;
+  rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr static_tf_subscription_;
+  rclcpp::Service<SetComplianceFrame>::SharedPtr compliance_service_;
+  void configureComplianceService();
+  void setComplianceFrame(const std::shared_ptr<SetComplianceFrame::Request> request,
+                          std::shared_ptr<SetComplianceFrame::Response> response);
+
   std::unique_ptr<tf2_ros::Buffer> command_tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> command_tf_listener_;
   double init_k_pos_{};
@@ -76,7 +91,11 @@ private:
   Eigen::Matrix<double, 6, 1> dither_wrench_{Eigen::Matrix<double, 6, 1>::Zero()};
   Eigen::VectorXd dither_torque_;
 
-  control::ControlCommand last_command_;
+  struct CartesianInput : control::ControlCommand {
+    using control::ControlCommand::ControlCommand;
+    CommandPivot pivot;
+  };
+  CartesianInput last_command_;
   bool have_last_command_{false};
   std::mutex command_mutex_;
   size_t debug_tick_{0};
@@ -92,7 +111,7 @@ private:
   Eigen::VectorXd nullspace_stiffness_;
   const double TAU_NULLSPACE_MAX_{5.0};
 
-  realtime_tools::RealtimeBuffer<control::ControlCommand> rt_cartesian_cmd_buffer_;
+  realtime_tools::RealtimeBuffer<CartesianInput> rt_cartesian_cmd_buffer_;
   rclcpp::Subscription<compliant_controllers_msgs::msg::CartesianCommand>::SharedPtr cartesian_command_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr position_stiffness_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr orientation_stiffness_sub_;

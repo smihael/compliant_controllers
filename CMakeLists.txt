@@ -37,6 +37,8 @@ find_package(pinocchio REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(ros2_control_robot_dynamics REQUIRED)
 find_package(urdf REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 
 add_library(cartesian_impedance_impl SHARED
@@ -109,6 +111,7 @@ endif()
 
 add_library(${PROJECT_NAME} SHARED
   src/cmove_action_server.cpp
+  src/set_compliance_frame.cpp
   src/payload_compensation.cpp
   src/async_diagnostic_logger.cpp
   src/cartesian_error_biased_dither.cpp
@@ -144,6 +147,8 @@ ament_target_dependencies(${PROJECT_NAME}
   ament_index_cpp
   ros2_control_robot_dynamics
   urdf
+  tf2
+  tf2_msgs
   tf2_ros
 )
 
@@ -193,10 +198,12 @@ install(DIRECTORY launch/
 
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME} cartesian_impedance_impl joint_impedance_impl)
-ament_export_dependencies(controller_interface pluginlib rclcpp rclcpp_action rclcpp_lifecycle hardware_interface geometry_msgs std_msgs sensor_msgs franka_msgs pinocchio ament_index_cpp ros2_control_robot_dynamics urdf tf2_ros)
+ament_export_dependencies(controller_interface pluginlib rclcpp rclcpp_action rclcpp_lifecycle hardware_interface geometry_msgs std_msgs sensor_msgs franka_msgs pinocchio ament_index_cpp ros2_control_robot_dynamics urdf tf2 tf2_msgs tf2_ros)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_online_pivot test/test_online_pivot.cpp)
+  target_link_libraries(test_online_pivot cartesian_impedance_impl)
   ament_add_gtest(test_controller_input_snapshot test/test_controller_input_snapshot.cpp)
   ament_target_dependencies(test_controller_input_snapshot compliant_controllers_msgs)
   target_include_directories(test_controller_input_snapshot PRIVATE src include ${EIGEN3_INCLUDE_DIRS})

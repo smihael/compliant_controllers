@@ -41,7 +41,8 @@ protected:
   void configureStateService();
   void setImplementationParameter(const std::string& name, const control::AbstractController::ParameterValue& value);
   void captureImplementationInput(const control::ControlCommand& command,
-                                  const rclcpp::Time& time, const rclcpp::Duration& period);
+                                  const rclcpp::Time& time, const rclcpp::Duration& period,
+                                  const CommandPivot& pivot = {});
   ControllerInputSnapshotBuffer input_snapshot_;
  private:
   void getControllerState(

@@ -40,9 +40,9 @@ void GenericControllerWrapper::configureStateService() {
 }
 void GenericControllerWrapper::captureImplementationInput(
     const control::ControlCommand& command, const rclcpp::Time& time,
-    const rclcpp::Duration& period) {
+    const rclcpp::Duration& period, const CommandPivot& pivot) {
   input_snapshot_.tryPublish(command,state_buffer_,time.nanoseconds(),
-                            static_cast<int>(time.get_clock_type()),period.seconds());
+                            static_cast<int>(time.get_clock_type()),period.seconds(),pivot);
 }
 void GenericControllerWrapper::getControllerState(
     const std::shared_ptr<compliant_controllers_msgs::srv::GetControllerState::Request> request,
@@ -56,10 +56,14 @@ void GenericControllerWrapper::getControllerState(
   response->implementation_parameters=snapshot_implementation_parameters_;
   response->reference_frame=snapshot_reference_frame_;
   response->control_frame=snapshot_control_frame_;
-  response->compliance_frame=snapshot_compliance_frame_;
-  response->compliance_frame_enabled=snapshot_compliance_enabled_;
-  const auto& translation=snapshot_control_to_compliance_.translation();
-  const Eigen::Quaterniond rotation(snapshot_control_to_compliance_.linear());
+  ControllerInputSnapshot sample(snapshot_joint_names_.size());
+  response->available=input_snapshot_.copy(sample);
+  const bool override_pivot = response->available && sample.pivot.frame.enabled;
+  response->compliance_frame = override_pivot ? sample.pivot.name.data() : snapshot_compliance_frame_;
+  response->compliance_frame_enabled = override_pivot || snapshot_compliance_enabled_;
+  const auto& transform = override_pivot ? sample.pivot.frame.T_ES : snapshot_control_to_compliance_;
+  const auto translation = transform.translation();
+  const Eigen::Quaterniond rotation(transform.linear());
   response->control_to_compliance.translation.x=translation.x();
   response->control_to_compliance.translation.y=translation.y();
   response->control_to_compliance.translation.z=translation.z();
@@ -69,8 +73,6 @@ void GenericControllerWrapper::getControllerState(
   response->control_to_compliance.rotation.w=rotation.w();
   response->joint_state.name=snapshot_joint_names_;
   if (request->include_robot_description) response->robot_description=snapshot_robot_description_;
-  ControllerInputSnapshot sample(snapshot_joint_names_.size());
-  response->available=input_snapshot_.copy(sample);
   if (!response->available) {
     response->message="No implementation input captured since configure/activation.";
     return;

@@ -23,13 +23,18 @@ TEST(InputSnapshot, ConcurrentReadsNeverMixInputsFromDifferentSteps) {
   std::atomic<bool> done{false}; std::atomic<int> errors{0};
   std::thread reader([&]{ ControllerInputSnapshot out(7); while(!done.load()) {
     if (buffer.copy(out) && (out.command.position.x()!=out.state.q[0] ||
-        out.command.wrench[5]!=out.state.q[0] || out.stamp_ns!=static_cast<std::int64_t>(out.state.q[0]))) ++errors;
+        out.command.wrench[5]!=out.state.q[0] ||
+        out.pivot.frame.T_ES.translation().z()!=out.state.q[0] ||
+        out.stamp_ns!=static_cast<std::int64_t>(out.state.q[0]))) ++errors;
   }});
   control::ControlCommand command(7); control::ControllerState state(7);
   state.position.setZero(); state.orientation.setIdentity();
+  CommandPivot pivot;
+  pivot.frame.enabled = true;
   for(int i=1;i<20000;++i) {
     command.position.x()=i; command.wrench[5]=i; state.q[0]=i;
-    buffer.tryPublish(command,state,i,3,.001);
+    pivot.frame.T_ES.translation().z() = i;
+    buffer.tryPublish(command,state,i,3,.001,pivot);
   }
   done=true; reader.join(); EXPECT_EQ(errors.load(),0);
 }

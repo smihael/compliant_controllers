@@ -73,6 +73,59 @@ ros2 control list_hardware_interfaces --controller-manager /controller_manager
 - `control_frame` selects the model TCP. `compliance_frame` sets the spring
   point and gain axes independently.
 
+### Change the compliance frame online
+
+Build `compliant_controllers_msgs` with `SetComplianceFrame.srv` and rebuild the
+controller. The active Cartesian impedance controller exposes
+`~/set_compliance_frame`. A service request changes the spring point and local
+gain axes independently of the pose target. No new URDF link or TF publisher
+is needed for the offset point.
+
+Set the pivot 35 mm along the existing hand TCP's Z axis:
+
+```bash
+ros2 service call /fr3/cartesian_impedance_controller/set_compliance_frame \
+  compliant_controllers_msgs/srv/SetComplianceFrame \
+  '{frame_id: fr3_hand_tcp, offset: {translation: {z: 0.035}, rotation: {w: 1.0}}}'
+```
+
+The controller resolves a rigid URDF frame or a static TF path from the
+control frame once per call. It composes `control_T_parent * parent_T_pivot`.
+Use metres and a normalized quaternion. The offset defaults to identity.
+Dynamic references and requests during active CMove are rejected.
+
+The existing control-frame reference and numerical gains are retained.
+The change is a step, with no interpolation. Switching under load, during
+motion, or with nonzero tracking error may cause a torque discontinuity.
+Switch while stationary and unloaded with the reference at the measured pose.
+
+Success means queued. Check the effective `control_to_compliance` transform
+in a fresh `~/get_controller_state` sample. For a nonidentity offset the
+controller reports `__compliance__`, a reserved local target name usable in
+CartesianCommand. It is not broadcast to TF. A command to another frame
+does not change the spring point. Franka EE and external wrench publishers
+are independent of this service.
+
+With the optional FR3 demo tools, after checking the offset, enable free
+rotation at the current measured pivot with the following command:
+
+```bash
+ros2 run compliant_controllers_tools tcp_pivot.py --namespace /fr3 --frame __compliance__ --send
+```
+
+To restore the initial gains at the current pose and then the configured point:
+
+```bash
+ros2 run compliant_controllers_tools tcp_pivot.py --namespace /fr3 --reset --send
+ros2 service call /fr3/cartesian_impedance_controller/set_compliance_frame \
+  compliant_controllers_msgs/srv/SetComplianceFrame '{reset: true}'
+```
+
+Reset alone leaves the gains unchanged. Controller reactivation restores
+the configured point. To exercise the isolated FR3 mock from this repository
+with the demo packages and this build sourced, run
+`ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=191 python3 test/compliance_service_mock.py`.
+
 ## Payload compensation
 
 Enable `payload_compensation_enabled` and call `~/set_payload` with the extra

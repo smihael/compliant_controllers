@@ -4,13 +4,13 @@ namespace compliant_controllers {
 void GenericCartesianControllerWrapper::setPayload(
     const std::shared_ptr<compliant_controllers_msgs::srv::SetPayload::Request> request,
     std::shared_ptr<compliant_controllers_msgs::srv::SetPayload::Response> response) {
-  std::lock_guard<std::mutex> lock(payload_mutex_);
+  std::lock_guard<std::mutex> lock(service_mutex_);
   response->success = false;
   if (!payload_configured_ || !payload_compensation_enabled_) {
     response->message = "Payload compensation is not configured and enabled";
     return;
   }
-  if (request->apply_on_activation && payload_controller_active_) {
+  if (request->apply_on_activation && controller_active_) {
     response->message = "apply_on_activation requires an inactive controller; deactivate through controller_manager first";
     return;
   }

@@ -66,13 +66,17 @@ CallbackReturn GenericCartesianControllerWrapper::on_init() {
 
 CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_lifecycle::State & /*previous_state*/) {
 
-  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
+  std::lock_guard<std::mutex> service_lock(service_mutex_);
   payload_configured_ = false;
-  payload_controller_active_ = false;
+  controller_active_ = false;
   payload_apply_on_activation_ = false;
   payload_activation_target_ = PayloadProperties{};
   payload_target_base_ = PayloadProperties{};
   payload_service_.reset();
+  impedance_ = nullptr;
+  compliance_service_.reset();
+  static_tf_subscription_.reset();
+  static_tf_.reset();
   payload_compensation_.reset();
   rt_payload_buffer_.writeFromNonRT(PayloadProperties{});
   get_node()->get_parameter("payload_compensation_enabled", payload_compensation_enabled_);
@@ -197,7 +201,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
     if (frame.enabled && !impedance) {
       throw std::invalid_argument("compliance_frame requires CartesianImpedanceImpl");
     }
-    compliance_frame_enabled_ = frame.enabled;
+    configured_compliance_ = frame;
     if (impedance) impedance->configureComplianceFrame(frame);
   } catch (const std::exception& e) {
     RCLCPP_ERROR(logger_, "Failed to configure compliance_frame '%s': %s",
@@ -230,7 +234,9 @@ CallbackReturn GenericCartesianControllerWrapper::on_configure(const rclcpp_life
   payload_jacobian_.setZero(6, num_joints_);
   payload_torque_.setZero(num_joints_);
   payload_configured_ = true;
-  if (dynamic_cast<CartesianImpedanceImpl*>(impl_)) {
+  impedance_ = dynamic_cast<CartesianImpedanceImpl*>(impl_);
+  if (impedance_) {
+    configureComplianceService();
     payload_service_ = get_node()->create_service<compliant_controllers_msgs::srv::SetPayload>(
       "~/set_payload", std::bind(&GenericCartesianControllerWrapper::setPayload, this,
                                 std::placeholders::_1, std::placeholders::_2));
@@ -295,8 +301,8 @@ void GenericCartesianControllerWrapper::logActivationSummary() {
 
 CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifecycle::State & /*previous_state*/) {
   input_snapshot_.invalidate();
-  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
-  payload_controller_active_ = false;
+  std::lock_guard<std::mutex> service_lock(service_mutex_);
+  controller_active_ = false;
   state_buffer_ = control::ControllerState(num_joints_);
   readControllerState(state_buffer_);
   const bool activation_model_ok = robot_model_.update(state_buffer_.q);
@@ -311,7 +317,10 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
   error_biased_dither_.reset();
   diagnostic_logger_.start();
 
-  control::ControlCommand init_cmd(static_cast<size_t>(num_joints_));
+  if (impedance_) {
+    impedance_->configureComplianceFrame(configured_compliance_);
+  }
+  CartesianInput init_cmd(static_cast<size_t>(num_joints_));
   init_cmd.position = state_buffer_.position;
   init_cmd.orientation = state_buffer_.orientation;
   init_cmd.velocity.setZero();
@@ -368,7 +377,7 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
     sanitizeTorqueOutput();
     writeTorqueOutput();
   }
-  payload_controller_active_ = true;
+  controller_active_ = true;
   cmove_.activate();
   logActivationSummary();
   RCLCPP_DEBUG_STREAM(logger_, "Initial q: " << state_buffer_.q.transpose() << " | tau: " << state_buffer_.tau.transpose() << " | ee: [" << state_buffer_.position.transpose() << "]");
@@ -378,10 +387,10 @@ CallbackReturn GenericCartesianControllerWrapper::on_activate(const rclcpp_lifec
 
 CallbackReturn GenericCartesianControllerWrapper::on_deactivate(const rclcpp_lifecycle::State & /*previous_state*/) {
   cmove_.deactivate();
-  std::lock_guard<std::mutex> payload_lock(payload_mutex_);
+  std::lock_guard<std::mutex> service_lock(service_mutex_);
   diagnostic_logger_.stop();
   for (auto & ci : command_interfaces_) { ci.set_value(0.0); }
-  payload_controller_active_ = false;
+  controller_active_ = false;
   return CallbackReturn::SUCCESS;
 }
 
@@ -424,9 +433,18 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
                          "Dropping CartesianCommand with empty target_frame.");
     return;
   }
+  // Resolve the controller-local alias and publish the new reference under
+  // the same non-RT lock as the service, so neither can undo the other.
+  std::lock_guard<std::mutex> lock(command_mutex_);
   Eigen::Isometry3d T_EC = Eigen::Isometry3d::Identity();
   const auto controlled = target_frame_transforms_.find(target_frame);
-  if (controlled != target_frame_transforms_.end()) {
+  if (target_frame == kVirtualPivot) {
+    if (!last_command_.pivot.frame.enabled || target_frame != last_command_.pivot.name.data()) {
+      RCLCPP_WARN_THROTTLE(logger_, *get_node()->get_clock(), 2000, "No virtual pivot selected.");
+      return;
+    }
+    T_EC = last_command_.pivot.frame.T_ES;
+  } else if (controlled != target_frame_transforms_.end()) {
     T_EC = controlled->second;
   } else {
     try {
@@ -462,7 +480,8 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
     }
   }
 
-  control::ControlCommand cmd(static_cast<size_t>(num_joints_));
+  CartesianInput cmd(static_cast<size_t>(num_joints_));
+  cmd.pivot = last_command_.pivot;
 
   cmd.position = {msg->pose.position.x, msg->pose.position.y, msg->pose.position.z};
 
@@ -534,7 +553,7 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
   const Eigen::Vector3d measured_lever = state_buffer_.orientation * T_EC.translation();
   cmd.velocity.head<3>() -= cmd.velocity.tail<3>().cross(desired_lever);
   cmd.wrench.tail<3>() += measured_lever.cross(cmd.wrench.head<3>());
-  if (!compliance_frame_enabled_) {
+  if (!configured_compliance_.enabled && !cmd.pivot.frame.enabled) {
     cmd.stiffness.topLeftCorner<3, 3>() =
         (R * cmd.stiffness.topLeftCorner<3, 3>() * R.transpose()).eval();
     cmd.stiffness.bottomRightCorner<3, 3>() =
@@ -577,12 +596,9 @@ void GenericCartesianControllerWrapper::cartesian_command_callback(const complia
   oss << "  torque feedforward: " << cmd.tau_ff.transpose() << "\n";  
   RCLCPP_DEBUG(logger_, "%s", oss.str().c_str());
 
-  {
-    std::lock_guard<std::mutex> lock(command_mutex_);
-    last_command_ = cmd;
-    have_last_command_ = true;
-    rt_cartesian_cmd_buffer_.writeFromNonRT(last_command_);
-  }
+  last_command_ = cmd;
+  have_last_command_ = true;
+  rt_cartesian_cmd_buffer_.writeFromNonRT(last_command_);
   cmove_.releaseHold();
 }
 
@@ -685,7 +701,8 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     return controller_interface::return_type::ERROR;
   }
   const bool cmove_active = cmove_.update(state_buffer_, pose_ok, period.seconds());
-  const control::ControlCommand* latest_cmd = rt_cartesian_cmd_buffer_.readFromRT();
+  const auto* input = rt_cartesian_cmd_buffer_.readFromRT();
+  const control::ControlCommand* latest_cmd = input;
   if (!latest_cmd || !validStepInput(*latest_cmd, state_buffer_, num_joints_)) {
     RCLCPP_ERROR(logger_, "Invalid Cartesian command; writing zero torque.");
     writeZeroTorques();
@@ -700,8 +717,12 @@ controller_interface::return_type GenericCartesianControllerWrapper::update(cons
     cmove_.apply(cmove_command_);
     latest_cmd = &cmove_command_;
   }
-  // call step function of the controller implementation, returning control output torques
-  captureImplementationInput(*latest_cmd, time, period);
+  // Only the update thread changes the active implementation's spring point.
+  if (impedance_) {
+    const auto& frame = input->pivot.frame.enabled ? input->pivot.frame : configured_compliance_;
+    impedance_->configureComplianceFrame(frame);
+  }
+  captureImplementationInput(*latest_cmd, time, period, input->pivot);
   const bool step_ok = impl_ && impl_->step(*latest_cmd, state_buffer_, tau_out_, period.seconds());
   if (!step_ok) {
     RCLCPP_ERROR(logger_,
